@@ -3,8 +3,21 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Literal, Optional, Set
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
 from pydantic import BaseModel, Field
+
+# Entitlement tier is a trust decision and must NOT come from the
+# client-controlled request body. It is resolved from a header that only the
+# trusted internal caller (outerface) is allowed to set; anything else (e.g.
+# a direct/untrusted client) is treated as the lowest tier.
+ALLOWED_TIERS = {"free", "pro", "api"}
+USER_TIER_HEADER = "X-Venice-User-Tier"
+
+
+def _resolve_user_tier(header_value: Optional[str]) -> str:
+    if header_value and header_value.lower() in ALLOWED_TIERS:
+        return header_value.lower()
+    return "free"
 
 from .classifiers.complexity_classifier import ComplexityClassifier
 from .classifiers.content_classifier import ContentClassifier
@@ -39,7 +52,9 @@ class RouterRequest(BaseModel):
     has_video: bool = False
     has_audio: bool = False
 
-    user_tier: Literal["free", "pro", "api"] = "free"
+    # NOTE: user_tier intentionally removed from the request body. It is an
+    # entitlement/cost decision and is resolved server-side from a trusted
+    # header (see _resolve_user_tier), never from caller-supplied JSON.
     prefer_speed: bool = False
     prefer_quality: bool = False
 
@@ -118,8 +133,12 @@ def _should_enhance(task_type: TaskType, request: RouterRequest) -> bool:
 
 
 @app.post("/v1/route", response_model=RouterResponse)
-async def route_request(request: RouterRequest) -> RouterResponse:
+async def route_request(
+    request: RouterRequest,
+    x_venice_user_tier: Optional[str] = Header(default=None, alias=USER_TIER_HEADER),
+) -> RouterResponse:
     start = time.perf_counter()
+    user_tier = _resolve_user_tier(x_venice_user_tier)
 
     task_result = task_classifier.classify(
         prompt=request.prompt,
@@ -157,12 +176,14 @@ async def route_request(request: RouterRequest) -> RouterResponse:
             )
             complexity_tier = cc.tier
 
+    selector_request = request.model_dump()
+    selector_request["user_tier"] = user_tier
     selected_models = model_selector.select(
         task_type=task_type.value,
         content_result=content_result,
         complexity_tier=complexity_tier,  # type: ignore[arg-type]
         roleplay_result=roleplay_result,
-        request=request.model_dump(),
+        request=selector_request,
     )
 
     settings_override: Optional[SettingsOverride] = None
