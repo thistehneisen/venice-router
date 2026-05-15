@@ -6,6 +6,77 @@ from typing import Any, Dict, List, Literal, Optional, Set
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
+# Defense-in-depth input bounds. The classifiers are linear-volumetric over
+# input size; without these caps a single large unauthenticated request can
+# monopolise a worker. Values are generous for legitimate routing input.
+MAX_TEXT_CHARS = 8_000
+MAX_MESSAGES = 50
+MAX_BODY_BYTES = 256 * 1024
+
+
+class LimitRequestBodyMiddleware:
+    """Reject oversized request bodies before they are parsed into memory.
+
+    Buffers at most ``max_bytes`` and returns 413 if exceeded, so peak memory
+    per request is bounded even for chunked uploads with no Content-Length.
+    """
+
+    def __init__(self, app, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    if int(value) > self.max_bytes:
+                        await self._reject(send)
+                        return
+                except ValueError:
+                    pass
+
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            body += message.get("body", b"")
+            if len(body) > self.max_bytes:
+                await self._reject(send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay, send)
+
+    async def _reject(self, send) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b'{"detail":"request body too large"}',
+            }
+        )
+
 from .classifiers.complexity_classifier import ComplexityClassifier
 from .classifiers.content_classifier import ContentClassifier
 from .classifiers.roleplay_classifier import RoleplayClassifier
@@ -13,6 +84,7 @@ from .classifiers.task_classifier import TaskClassifier, TaskType
 from .model_selector import ModelSelector
 
 app = FastAPI(title="Venice Unified Router", version="v3")
+app.add_middleware(LimitRequestBodyMiddleware, max_bytes=MAX_BODY_BYTES)
 
 task_classifier = TaskClassifier()
 content_classifier = ContentClassifier()
@@ -23,13 +95,13 @@ model_selector = ModelSelector()
 
 class RouterMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
-    content: str
+    content: str = Field(max_length=MAX_TEXT_CHARS)
 
 
 class RouterRequest(BaseModel):
-    prompt: str
-    messages: Optional[List[RouterMessage]] = None
-    system_prompt: Optional[str] = None
+    prompt: str = Field(max_length=MAX_TEXT_CHARS)
+    messages: Optional[List[RouterMessage]] = Field(default=None, max_length=MAX_MESSAGES)
+    system_prompt: Optional[str] = Field(default=None, max_length=MAX_TEXT_CHARS)
 
     has_image: bool = False
     image_count: int = 0
@@ -118,7 +190,9 @@ def _should_enhance(task_type: TaskType, request: RouterRequest) -> bool:
 
 
 @app.post("/v1/route", response_model=RouterResponse)
-async def route_request(request: RouterRequest) -> RouterResponse:
+def route_request(request: RouterRequest) -> RouterResponse:
+    # Sync endpoint: Starlette runs this in its bounded threadpool so the
+    # CPU-bound classifiers never block the event loop / other requests.
     start = time.perf_counter()
 
     task_result = task_classifier.classify(
